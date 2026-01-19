@@ -11,6 +11,7 @@ from tinygrad.engine.jit import TinyJit
 from tinygrad.dtype import dtypes
 
 from gtinygrad.types import Mesh, RenderTarget, Buffer
+from gtinygrad.shader import ShaderPipeline, create_shader_pipeline
 
 
 class Renderer:
@@ -34,6 +35,8 @@ class Renderer:
     self.render_target = RenderTarget(width, height)
     self._projection_matrix = self._create_default_projection()
     self._view_matrix = self._create_default_view()
+    self._shader_pipeline = create_shader_pipeline()
+    self._light_direction = Tensor([0.0, -0.707, 0.707], dtype=dtypes.float32)
 
   def _create_default_projection(self) -> Tensor:
     """Create a default perspective projection matrix."""
@@ -66,6 +69,19 @@ class Renderer:
     if matrix.shape != (4, 4):
       raise ValueError("View matrix must be 4x4")
     self._view_matrix = matrix
+
+  def set_light_direction(self, direction: Tensor):
+    """
+    Set the directional light direction.
+
+    Args:
+      direction: 3D vector indicating light direction
+    """
+    if direction.shape != (3,):
+      raise ValueError("Light direction must be a 3D vector")
+    # Normalize the light direction
+    length = (direction * direction).sum().sqrt()
+    self._light_direction = direction / (length + 1e-8)
 
   def clear(self, color: tuple = (0.0, 0.0, 0.0, 1.0)):
     """
@@ -102,7 +118,7 @@ class Renderer:
 
   def render_mesh(self, mesh: Mesh, model_matrix: Optional[Tensor] = None):
     """
-    Render a mesh to the render target.
+    Render a mesh to the render target using the shader pipeline.
 
     Args:
       mesh: The mesh to render
@@ -111,15 +127,33 @@ class Renderer:
     if model_matrix is None:
       model_matrix = Tensor.eye(4, dtype=dtypes.float32)
 
-    # Extract position data from vertex buffer
-    # Assuming vertex buffer format: [position(3), normal(3), texcoord(2), ...]
-    positions = mesh.vertex_buffer[:, :3]
+    # Compute MVP matrix
+    mvp = self._projection_matrix @ self._view_matrix @ model_matrix
 
-    # Transform vertices
-    transformed = self._transform_vertices(positions, model_matrix)
+    # Run vertex shader
+    clip_space_positions, vertex_attributes = self._shader_pipeline.vertex_shader(
+      mesh.vertex_buffer, mvp
+    )
 
-    # TODO: Implement rasterization
-    # For now, this is a placeholder that demonstrates the structure
+    # For now, we'll process all vertices as fragments (no rasterization yet)
+    # In a full implementation, this would involve:
+    # 1. Clipping triangles to view frustum
+    # 2. Perspective division (divide by w)
+    # 3. Viewport transformation
+    # 4. Rasterization (scan conversion)
+    # 5. Interpolation of vertex attributes per fragment
+
+    # Simplified: treat vertex attributes as fragment attributes
+    colors = self._shader_pipeline.fragment_shader(
+      vertex_attributes, self._light_direction
+    )
+
+    # Store the result (simplified - in real rendering this would write to framebuffer)
+    # For now, we realize the tensors to ensure computation happens
+    clip_space_positions.realize()
+    colors.realize()
+
+    return clip_space_positions, colors
 
   def resize(self, width: int, height: int):
     """

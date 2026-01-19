@@ -14,6 +14,8 @@ from gtinygrad.renderer import Renderer
 from gtinygrad.camera import Camera
 from gtinygrad import shapes
 from gtinygrad import transform
+from gtinygrad import shader
+from gtinygrad.shader import ShaderPipeline, create_shader_pipeline
 
 __all__ = [
     "Tensor",
@@ -28,6 +30,9 @@ __all__ = [
     "Camera",
     "shapes",
     "transform",
+    "shader",
+    "ShaderPipeline",
+    "create_shader_pipeline",
 ]
 
 __version__ = "0.1.0"
