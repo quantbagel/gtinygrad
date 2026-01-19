@@ -16,8 +16,10 @@ from gtinygrad import shapes
 from gtinygrad import transform
 from gtinygrad import shader
 from gtinygrad import lighting
+from gtinygrad import raytrace
 from gtinygrad.shader import ShaderPipeline, create_shader_pipeline
 from gtinygrad.lighting import PointLight, DirectionalLight, AmbientLight
+from gtinygrad.raytrace import RayTracer, Material, Sphere, Plane, create_cornell_box_scene
 
 __all__ = [
     "Tensor",
@@ -34,11 +36,17 @@ __all__ = [
     "transform",
     "shader",
     "lighting",
+    "raytrace",
     "ShaderPipeline",
     "create_shader_pipeline",
     "PointLight",
     "DirectionalLight",
     "AmbientLight",
+    "RayTracer",
+    "Material",
+    "Sphere",
+    "Plane",
+    "create_cornell_box_scene",
 ]
 
 __version__ = "0.1.0"
