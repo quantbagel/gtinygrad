@@ -138,7 +138,7 @@ class Camera:
     up_y = right[2] * forward[0] - right[0] * forward[2]
     up_z = right[0] * forward[1] - right[1] * forward[0]
 
-    return Tensor([up_x, up_y, up_z], dtype=dtypes.float32)
+    return Tensor.stack(up_x, up_y, up_z)
 
   def look_at(self, target: Tuple[float, float, float]):
     """
