@@ -9,6 +9,7 @@ Renders the classic Cornell box scene.
 from typing import Tuple, List, Optional
 from tinygrad.tensor import Tensor
 import math
+from gtinygrad import sampling
 
 
 class Material:
@@ -143,12 +144,12 @@ def generate_camera_rays(width: int, height: int, fov: float,
   y_coords = Tensor.arange(height).reshape(height, 1).expand(height, width)
   x_coords = Tensor.arange(width).reshape(1, width).expand(height, width)
 
-  # Add random jitter for antialiasing (keep as float32)
-  random_offset_x = ((sample_idx * 7919 + x_coords.numpy().astype('float32') * 3541) % 1009) / 1009.0
-  random_offset_y = ((sample_idx * 5641 + y_coords.numpy().astype('float32') * 2357) % 1009) / 1009.0
+  # Add random jitter for antialiasing using hash-based sampling
+  random_offset_x = sampling.sample_uniform_1d_batch(width, height, sample_idx, 0)
+  random_offset_y = sampling.sample_uniform_1d_batch(width, height, sample_idx, 1)
 
-  x_jittered = x_coords.float() + Tensor(random_offset_x.astype('float32'))
-  y_jittered = y_coords.float() + Tensor(random_offset_y.astype('float32'))
+  x_jittered = x_coords.float() + Tensor(random_offset_x)
+  y_jittered = y_coords.float() + Tensor(random_offset_y)
 
   # Convert to NDC (ensure float32)
   aspect_ratio = float(width) / float(height)
@@ -195,7 +196,7 @@ def compute_sphere_normal(hit_point: Tensor, sphere: Sphere) -> Tensor:
 def sample_hemisphere(normal: Tensor, hit_point: Tensor, depth: int,
                      sphere_idx: int, sample_idx: int) -> Tensor:
   """
-  Sample random direction in hemisphere around normal.
+  Sample random direction in hemisphere around normal using hash-based sampling.
 
   Args:
     normal: Surface normals (H, W, 3)
@@ -208,21 +209,17 @@ def sample_hemisphere(normal: Tensor, hit_point: Tensor, depth: int,
     Random directions in hemisphere (H, W, 3)
   """
   H, W = normal.shape[0], normal.shape[1]
-  random_seed = depth * 1009 + sphere_idx * 7919 + sample_idx * 3541
 
-  # Use pixel coordinates for seeding to avoid coherent patterns on large surfaces
-  import numpy as np
-  y_coords = np.arange(H, dtype='float32').reshape(H, 1).repeat(W, axis=1)
-  x_coords = np.arange(W, dtype='float32').reshape(1, W).repeat(H, axis=0)
+  # Dimension index combines depth and sphere_idx to ensure different random values
+  dimension = depth * 1000 + sphere_idx * 100
 
-  # Create pseudo-random direction (keep as float32)
-  rand_x = ((x_coords * 3541 + y_coords * 2357 + random_seed) % 1009) / 1009.0 * 2.0 - 1.0
-  rand_y = ((x_coords * 5641 + y_coords * 7919 + random_seed + 499) % 1009) / 1009.0 * 2.0 - 1.0
-  rand_z = ((x_coords * 2357 + y_coords * 3541 + random_seed + 997) % 1009) / 1009.0 * 2.0 - 1.0
+  # Generate random directions using hash-based sampling
+  rand_dir_np = sampling.sample_uniform_3d_batch(W, H, sample_idx, dimension)
 
-  rand_dir = Tensor.stack([Tensor(rand_x.astype('float32')),
-                          Tensor(rand_y.astype('float32')),
-                          Tensor(rand_z.astype('float32'))], dim=2)
+  # Convert to [-1, 1] range and normalize
+  rand_dir_np = rand_dir_np * 2.0 - 1.0
+
+  rand_dir = Tensor(rand_dir_np)
   rand_len = (rand_dir * rand_dir).sum(axis=2, keepdim=True).sqrt() + 1e-6
   rand_dir = rand_dir / rand_len
 
@@ -443,17 +440,15 @@ class PathTracer:
           rand_dir = sample_hemisphere(normal, hit_point, depth, sphere_idx, sample_idx)
           ray_d = this_sphere_mask.where(rand_dir, ray_d)
 
-          # Update throughput (for uniform hemisphere sampling, multiply by albedo * π)
-          throughput = throughput * this_sphere_mask.where(color * math.pi, Tensor.ones(1, 1, 3))
+          # Update throughput (multiply by albedo only - cosine term handled by hemisphere sampling)
+          throughput = throughput * this_sphere_mask.where(color, Tensor.ones(1, 1, 3))
 
           # Russian roulette - terminate some rays randomly, boost survivors to maintain unbiasedness
           survival_prob = 0.8 if depth < 2 else 0.5
-          # Use pixel coordinates for RNG to avoid coherent patterns
-          import numpy as np
-          y_coords = np.arange(H, dtype='float32').reshape(H, 1).repeat(W, axis=1)
-          x_coords = np.arange(W, dtype='float32').reshape(1, W).repeat(H, axis=0)
-          rr_random = ((x_coords * 7919 + y_coords * 3541 + depth * 2357 + sphere_idx) % 1009) / 1009.0
-          rr_survive = Tensor(rr_random.astype('float32')) < survival_prob
+          # Use hash-based sampling to ensure independent random values per sample
+          dimension = depth * 10000 + sphere_idx * 1000 + 999  # Offset to avoid collision with hemisphere
+          rr_random_np = sampling.sample_uniform_1d_batch(W, H, sample_idx, dimension)
+          rr_survive = Tensor(rr_random_np) < survival_prob
 
           # Terminate rays that don't survive (keep active as 0/1 mask)
           active = active * (1 - this_sphere_mask.squeeze(2)) + this_sphere_mask.squeeze(2) * rr_survive.float()

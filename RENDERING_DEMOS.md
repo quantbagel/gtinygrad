@@ -115,17 +115,21 @@ python3 examples/photon_fields_demo.py
 
 **Configuration:**
 Edit the script to adjust:
-- Number of photons (default: 15000)
-- Photon radius (default: 0.08 for sharp caustics)
-- Samples per pixel for final gather (default: 32)
-- Resolution (default: 256x256)
+- Number of photons (default: 5000, increase for better quality)
+- Photon radius (default: 0.15, decrease for sharper caustics)
+- Samples per pixel for final gather (default: 16)
+- Resolution (default: 192x192)
+
+**Note:** Photon field building is memory-intensive. Start with default settings and increase gradually.
 
 **Output:** `photon_fields_caustics.png` - Scene with glass sphere creating caustics
 
-**Rendering time:**
-- Photon field building: ~10-20 seconds (one-time preprocessing)
-- Final gathering: ~30-60 seconds
-- Total: ~1-2 minutes
+**Rendering time:** (192×192, 5000 photons, 16 samples)
+- Photon field building: ~2-3 minutes (one-time preprocessing)
+- Final gathering: ~30-45 seconds
+- Total: ~3-4 minutes
+
+For higher quality (256×256, 10000+ photons), expect 10-15 minutes total.
 
 **Scene highlights:**
 - Glass sphere focuses light onto diffuse floor (caustics)

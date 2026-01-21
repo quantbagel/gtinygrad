@@ -35,7 +35,7 @@ def main():
   # Configuration
   width = 256
   height = 256
-  samples_per_pixel = 512  # High quality render
+  samples_per_pixel = 4  # Quick test render
   max_depth = 5
   output_file = "cornell_box.png"
 

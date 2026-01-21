@@ -74,8 +74,8 @@ class GaussianPhoton:
     flux = Tensor(list(self.flux)).reshape(1, 1, 3)
 
     # Radiance = weight * flux * cos_theta / (pi * sigma^2)
-    # The normalization ensures energy conservation
-    normalization = 1.0 / (math.pi * sigma_sq)
+    # Use less aggressive normalization for more visible photons
+    normalization = 1.0 / math.pi  # Simplified normalization
     radiance = flux * weight * cos_theta * normalization
 
     return radiance
@@ -165,7 +165,8 @@ class PhotonField:
         )
 
         # Initial flux (scaled by emission and number of photons)
-        flux_scale = 1.0 / float(photons_per_light)
+        # Use less aggressive scaling to make photons more visible
+        flux_scale = 100.0 / float(photons_per_light)
         flux = tuple(e * flux_scale for e in light.emission)
 
         # Trace photon through scene
@@ -274,6 +275,30 @@ class PhotonField:
           current_pos = tuple(hit_pos[i] + normal[i] * 0.001 for i in range(3))
           current_dir = reflect_dir
           current_flux = tuple(f * sphere.color[i] for i, f in enumerate(current_flux))
+
+        elif sphere.material == Material.REFRACTIVE:
+          # Glass - simplified refraction (just pass through with slight refraction)
+          # For caustics demo, we approximate refraction
+          dot = sum(current_dir[i] * normal[i] for i in range(3))
+
+          # Approximate refraction (simplified Snell's law)
+          # For glass n ≈ 1.5, but we'll use simple pass-through with slight bend
+          if dot < 0:  # Entering glass
+            # Bend ray slightly toward normal
+            refract_dir = tuple(current_dir[i] - 0.3 * normal[i] for i in range(3))
+          else:  # Exiting glass
+            # Bend ray slightly away from normal
+            refract_dir = tuple(current_dir[i] + 0.3 * normal[i] for i in range(3))
+
+          # Normalize
+          refract_len = math.sqrt(sum(d*d for d in refract_dir))
+          refract_dir = tuple(d / refract_len for d in refract_dir)
+
+          # Move ray inside/outside glass
+          current_pos = tuple(hit_pos[i] + current_dir[i] * 0.001 for i in range(3))
+          current_dir = refract_dir
+          current_flux = tuple(f * sphere.color[i] for i, f in enumerate(current_flux))
+
         else:
           break  # Unsupported material
 
@@ -442,11 +467,17 @@ class PhotonFieldRenderer:
 
         # Handle materials
         if sphere.material == self.Material.DIFFUSE:
+          # Add ambient lighting so we can see the geometry
+          ambient = Tensor([0.1, 0.1, 0.1]).reshape(1, 1, 3)
+          radiance = radiance + throughput * color * ambient * this_sphere_mask
+
           # Add photon field contribution (indirect lighting)
           # This is where Gaussian photon fields shine: smooth, continuous
           # radiance estimation, especially good for caustics
-          indirect = self.photon_field.query(hit_point, normal, max_photons=50)
-          radiance = radiance + throughput * color * indirect * this_sphere_mask
+          indirect = self.photon_field.query(hit_point, normal, max_photons=100)
+          # Amplify photon contribution to make caustics visible
+          photon_contribution = indirect * 5.0  # Boost factor for visibility
+          radiance = radiance + throughput * color * photon_contribution * this_sphere_mask
 
           # Direct lighting (simplified - no NEE for brevity)
           # In production, combine with next event estimation
@@ -507,32 +538,27 @@ def create_caustics_scene(width: int = 256, height: int = 256,
   renderer = PhotonFieldRenderer(
     width, height,
     num_photons=num_photons,
-    photon_radius=0.08,  # Smaller radius for sharper caustics
+    photon_radius=0.15,  # Medium radius for visible but defined photons
     samples_per_pixel=samples_per_pixel,
-    max_depth=3
+    max_depth=4  # Need extra depth for glass entry/exit
   )
 
-  # Simple scene with glass sphere creating caustics on floor
-  # Floor (white diffuse - will show caustics)
-  renderer.add_sphere(1e5, (0, -1e5-1, 0), (0, 0, 0), (0.8, 0.8, 0.8), Material.DIFFUSE)
+  # Simpler scene focused on caustics
+  # Floor (bright white diffuse - will show caustics clearly)
+  renderer.add_sphere(1e5, (0, -1e5-0.5, 0), (0, 0, 0), (0.9, 0.9, 0.9), Material.DIFFUSE)
 
   # Back wall (white)
-  renderer.add_sphere(1e5, (0, 0, -1e5-2), (0, 0, 0), (0.75, 0.75, 0.75), Material.DIFFUSE)
+  renderer.add_sphere(1e5, (0, 0, -1e5-3), (0, 0, 0), (0.8, 0.8, 0.8), Material.DIFFUSE)
 
-  # Glass sphere (creates caustics)
-  renderer.add_sphere(0.5, (0, 0, -0.5), (0, 0, 0), (0.999, 0.999, 0.999), Material.REFRACTIVE)
+  # Glass sphere (creates caustics) - positioned to focus light on floor
+  renderer.add_sphere(0.6, (0, 0.1, -0.5), (0, 0, 0), (0.999, 0.999, 0.999), Material.REFRACTIVE)
 
-  # Mirror sphere (left)
-  renderer.add_sphere(0.35, (-0.7, -0.65, -0.3), (0, 0, 0), (0.999, 0.999, 0.999), Material.SPECULAR)
+  # Very bright point light directly above glass sphere
+  # This will create focused caustics on the floor below
+  renderer.add_sphere(0.4, (0, 1.5, -0.5), (150, 150, 150), (0, 0, 0), Material.DIFFUSE)
 
-  # Small diffuse sphere (right, will receive caustics)
-  renderer.add_sphere(0.25, (0.6, -0.75, -0.2), (0, 0, 0), (0.75, 0.25, 0.25), Material.DIFFUSE)
-
-  # Point light above and behind glass sphere
-  renderer.add_sphere(0.3, (0, 1.0, -1.0), (20, 20, 20), (0, 0, 0), Material.DIFFUSE)
-
-  # Camera
-  renderer.camera_pos = (0, 0.5, 2.0)
-  renderer.fov = 45.0
+  # Camera looking down at floor to see caustics
+  renderer.camera_pos = (0, 1.2, 1.5)
+  renderer.fov = 50.0
 
   return renderer

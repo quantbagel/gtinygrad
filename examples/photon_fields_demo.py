@@ -40,10 +40,12 @@ def main():
   print()
 
   # Configuration
-  width = 256
-  height = 256
-  num_photons = 15000  # More photons = better caustics quality
-  samples_per_pixel = 32
+  # Note: Smaller settings to avoid memory issues
+  # For higher quality: increase gradually and monitor memory usage
+  width = 192
+  height = 192
+  num_photons = 5000  # More photons = better caustics quality
+  samples_per_pixel = 16
   output_file = "photon_fields_caustics.png"
 
   print(f"Resolution: {width}x{height}")
