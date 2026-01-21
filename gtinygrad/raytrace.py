@@ -73,6 +73,25 @@ class Plane:
     self.material = material
 
 
+class Box:
+  """Axis-aligned box primitive for raytracing."""
+
+  def __init__(self, min_corner: Tuple[float, float, float],
+               max_corner: Tuple[float, float, float],
+               material: Material):
+    """
+    Create an axis-aligned box.
+
+    Args:
+      min_corner: (x, y, z) minimum corner
+      max_corner: (x, y, z) maximum corner
+      material: Material properties
+    """
+    self.min_corner = min_corner
+    self.max_corner = max_corner
+    self.material = material
+
+
 class RayTracer:
   """GPU-accelerated path tracer using TinyJit."""
 
@@ -90,6 +109,7 @@ class RayTracer:
     self.max_bounces = max_bounces
     self.spheres: List[Sphere] = []
     self.planes: List[Plane] = []
+    self.boxes: List[Box] = []
     self.camera_pos = (0.0, 0.0, 5.0)
     self.camera_look_at = (0.0, 0.0, 0.0)
     self.fov = 60.0
@@ -101,6 +121,10 @@ class RayTracer:
   def add_plane(self, plane: Plane):
     """Add a plane to the scene."""
     self.planes.append(plane)
+
+  def add_box(self, box: Box):
+    """Add a box to the scene."""
+    self.boxes.append(box)
 
   def set_camera(self, pos: Tuple[float, float, float],
                  look_at: Tuple[float, float, float],
@@ -161,6 +185,45 @@ class RayTracer:
     hit_mask = ((t > 0.001) * (denom.abs() > 0.0001)).float()
 
     return hit_mask, t
+
+  def _ray_box_intersect(self, ray_origin: Tensor, ray_dir: Tensor,
+                         box_min: Tensor, box_max: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """
+    Test ray-box intersection using slab method.
+
+    Returns:
+      (hit_mask, hit_distance, hit_normal)
+    """
+    # Avoid division by zero
+    ray_dir_safe = (ray_dir.abs() < 1e-8).where(Tensor([1e-8]), ray_dir)
+
+    # Calculate intersections with all 6 slabs
+    t_min = (box_min - ray_origin) / ray_dir_safe
+    t_max = (box_max - ray_origin) / ray_dir_safe
+
+    # Swap if needed (ray could be going in negative direction)
+    t1 = Tensor.minimum(t_min, t_max)
+    t2 = Tensor.maximum(t_min, t_max)
+
+    # Find the largest t_near and smallest t_far
+    t_near = t1.max(axis=-1)  # Remove keepdim to get (H, W)
+    t_far = t2.min(axis=-1)    # Remove keepdim to get (H, W)
+
+    # Hit if t_near < t_far and t_far > 0
+    hit_mask = ((t_near < t_far) * (t_far > 0.001)).float()
+    t = (t_near < 0.001).where(t_far, t_near)
+
+    # Calculate normal at hit point
+    # TODO: Proper box normal calculation - for now just use outward normal from center
+    hit_point = ray_origin + ray_dir * t.unsqueeze(-1)
+    center = (box_min + box_max) * 0.5
+
+    # Normal points from center to hit point (approximate)
+    normal = hit_point - center
+    norm_len = (normal * normal).sum(axis=-1, keepdim=True).sqrt() + 1e-8
+    normal = normal / norm_len
+
+    return hit_mask, t, normal
 
   def render(self) -> Tensor:
     """
@@ -281,6 +344,29 @@ class RayTracer:
       )
       hit_mask = is_closer.squeeze(2).where(Tensor([1.0]), hit_mask)
 
+    # Test box intersections
+    for box in self.boxes:
+      box_min = Tensor(list(box.min_corner)).reshape(1, 1, 3)
+      box_max = Tensor(list(box.max_corner)).reshape(1, 1, 3)
+
+      mask, t, normal = self._ray_box_intersect(ray_origins, ray_dirs, box_min, box_max)
+
+      # Update if this is closer
+      is_closer = (mask * (t < closest_t)).unsqueeze(2)
+      closest_t = is_closer.squeeze(2).where(t, closest_t)
+
+      # Update hit information
+      box_color = Tensor(list(box.material.color)).reshape(1, 1, 3)
+      box_emission = Tensor(list(box.material.emission)).reshape(1, 1, 3)
+
+      hit_color = is_closer.where(box_color, hit_color)
+      hit_normal = is_closer.where(normal, hit_normal)
+      hit_emission = is_closer.where(box_emission, hit_emission)
+      hit_reflectivity = is_closer.squeeze(2).where(
+        Tensor([box.material.reflectivity]), hit_reflectivity
+      )
+      hit_mask = is_closer.squeeze(2).where(Tensor([1.0]), hit_mask)
+
     # Calculate hit points
     hit_points = ray_origins + ray_dirs * closest_t.unsqueeze(2)
 
@@ -346,7 +432,7 @@ class RayTracer:
 
 def create_cornell_box_scene(width: int = 512, height: int = 512, max_bounces: int = 4) -> RayTracer:
   """
-  Create a Cornell box scene with colored walls and spheres.
+  Create a Cornell box scene matching the classic reference rendering.
 
   Args:
     width: Image width
@@ -358,29 +444,26 @@ def create_cornell_box_scene(width: int = 512, height: int = 512, max_bounces: i
   """
   tracer = RayTracer(width, height, max_bounces)
 
-  # Set camera looking into the box from an angle
+  # Set camera looking into the box from outside at an angle
   tracer.set_camera(
-    pos=(0.0, 0.5, 2.8),  # Slightly above center, closer to box
-    look_at=(0.0, -0.3, -0.5),  # Looking slightly down and into the box
-    fov=60.0
+    pos=(0.0, 0.0, 5.0),  # Outside the box, looking in
+    look_at=(0.0, 0.0, 0.0),  # Looking at center
+    fov=40.0  # Narrower FOV for better perspective
   )
 
-  # Materials
-  white = Material(color=(0.9, 0.9, 0.9), reflectivity=0.0)
-  red = Material(color=(0.9, 0.1, 0.1), reflectivity=0.0)
-  green = Material(color=(0.1, 0.9, 0.1), reflectivity=0.0)
-  blue = Material(color=(0.1, 0.1, 0.9), reflectivity=0.0)
+  # Materials - all pure diffuse except glass sphere
+  white = Material(color=(0.73, 0.73, 0.73), reflectivity=0.0)
+  red = Material(color=(0.65, 0.05, 0.05), reflectivity=0.0)
+  blue = Material(color=(0.12, 0.45, 0.65), reflectivity=0.0)
 
-  # Reflective sphere materials
-  mirror = Material(color=(0.9, 0.9, 0.9), reflectivity=0.9)
-  glass_like = Material(color=(0.8, 0.8, 1.0), reflectivity=0.6)
-  gold_like = Material(color=(1.0, 0.84, 0.0), reflectivity=0.5)
+  # Glass-like sphere
+  glass = Material(color=(0.95, 0.95, 0.95), reflectivity=0.8)
 
-  # Light (emissive white sphere on ceiling)
-  light = Material(
+  # Area light (emissive white - we'll use a box for this)
+  light_material = Material(
     color=(1.0, 1.0, 1.0),
     reflectivity=0.0,
-    emission=(10.0, 10.0, 10.0)  # Very bright white light
+    emission=(18.0, 18.0, 18.0)  # Bright area light
   )
 
   # Box dimensions
@@ -393,7 +476,7 @@ def create_cornell_box_scene(width: int = 512, height: int = 512, max_bounces: i
     material=white
   ))
 
-  # Ceiling (white)
+  # Ceiling (white) - will add area light as separate box
   tracer.add_plane(Plane(
     point=(0.0, box_size, 0.0),
     normal=(0.0, -1.0, 0.0),
@@ -407,51 +490,39 @@ def create_cornell_box_scene(width: int = 512, height: int = 512, max_bounces: i
     material=white
   ))
 
-  # Left wall (red)
+  # Left wall (RED)
   tracer.add_plane(Plane(
     point=(-box_size, 0.0, 0.0),
     normal=(1.0, 0.0, 0.0),
     material=red
   ))
 
-  # Right wall (green)
+  # Right wall (BLUE)
   tracer.add_plane(Plane(
     point=(box_size, 0.0, 0.0),
     normal=(-1.0, 0.0, 0.0),
-    material=green
-  ))
-
-  # Blue wall (front - won't see much of this)
-  tracer.add_plane(Plane(
-    point=(0.0, 0.0, box_size),
-    normal=(0.0, 0.0, -1.0),
     material=blue
   ))
 
-  # Light source (small sphere at top)
-  tracer.add_sphere(Sphere(
-    center=(0.0, box_size - 0.3, 0.0),
-    radius=0.2,
-    material=light
+  # Area light on ceiling (rectangular emissive box)
+  tracer.add_box(Box(
+    min_corner=(-0.5, box_size - 0.05, -0.3),
+    max_corner=(0.5, box_size - 0.01, 0.3),
+    material=light_material
   ))
 
-  # Reflective spheres in the scene
+  # Reflective/glass sphere on the left
   tracer.add_sphere(Sphere(
-    center=(-0.6, -box_size + 0.5, -0.5),
+    center=(-0.6, -box_size + 0.5, -0.3),
     radius=0.5,
-    material=mirror
+    material=glass
   ))
 
-  tracer.add_sphere(Sphere(
-    center=(0.6, -box_size + 0.4, -0.3),
-    radius=0.4,
-    material=glass_like
-  ))
-
-  tracer.add_sphere(Sphere(
-    center=(0.0, -box_size + 0.3, 0.5),
-    radius=0.3,
-    material=gold_like
+  # Tall box in the middle-right
+  tracer.add_box(Box(
+    min_corner=(0.2, -box_size, -0.5),
+    max_corner=(0.9, box_size * 0.6, 0.2),
+    material=white
   ))
 
   return tracer
