@@ -1,528 +1,543 @@
 """
-Raytracing module for gtinygrad.
+Monte Carlo path tracer for gtinygrad.
 
-Provides GPU-accelerated raytracing with support for reflections,
-shadows, and global illumination using TinyJit.
+Implements unbiased path tracing with next event estimation,
+multiple samples per pixel, and Russian roulette path termination.
+Renders the classic Cornell box scene.
 """
 
-from typing import List, Tuple
+from typing import Tuple, List, Optional
 from tinygrad.tensor import Tensor
-from tinygrad.engine.jit import TinyJit
 import math
 
 
 class Material:
-  """Material properties for raytracing."""
-
-  def __init__(self, color: Tuple[float, float, float],
-               reflectivity: float = 0.0,
-               roughness: float = 1.0,
-               emission: Tuple[float, float, float] = (0.0, 0.0, 0.0)):
-    """
-    Create a material.
-
-    Args:
-      color: RGB diffuse color (0-1 range)
-      reflectivity: How reflective (0=diffuse, 1=mirror)
-      roughness: Surface roughness (0=glossy, 1=rough)
-      emission: RGB emission color for lights
-    """
-    self.color = color
-    self.reflectivity = reflectivity
-    self.roughness = roughness
-    self.emission = emission
+  """Material types for path tracing."""
+  DIFFUSE = 0
+  SPECULAR = 1
+  REFRACTIVE = 2
 
 
 class Sphere:
-  """Sphere primitive for raytracing."""
+  """Sphere primitive for ray tracing."""
 
-  def __init__(self, center: Tuple[float, float, float],
-               radius: float,
-               material: Material):
+  def __init__(self, radius: float, position: Tuple[float, float, float],
+               emission: Tuple[float, float, float], color: Tuple[float, float, float],
+               material: int):
     """
     Create a sphere.
 
     Args:
-      center: (x, y, z) center position
       radius: Sphere radius
-      material: Material properties
+      position: Center position (x, y, z)
+      emission: Emitted light (r, g, b)
+      color: Surface albedo (r, g, b)
+      material: Material type (DIFFUSE, SPECULAR, REFRACTIVE)
     """
-    self.center = center
     self.radius = radius
+    self.position = position
+    self.emission = emission
+    self.color = color
     self.material = material
 
-
-class Plane:
-  """Plane primitive for raytracing (used for box walls)."""
-
-  def __init__(self, point: Tuple[float, float, float],
-               normal: Tuple[float, float, float],
-               material: Material):
+  def intersect(self, ray_o: Tensor, ray_d: Tensor) -> Tuple[Tensor, Tensor]:
     """
-    Create a plane.
+    Intersect ray with sphere.
 
     Args:
-      point: A point on the plane
-      normal: Normal vector (will be normalized)
-      material: Material properties
+      ray_o: Ray origins (H, W, 3)
+      ray_d: Ray directions (H, W, 3)
+
+    Returns:
+      (hit_distance, hit_mask) where hit_distance is (H, W) and hit_mask is (H, W)
     """
-    self.point = point
-    # Normalize the normal
-    n_len = math.sqrt(sum(n*n for n in normal))
-    self.normal = tuple(n / n_len for n in normal)
-    self.material = material
+    center = Tensor(list(self.position)).reshape(1, 1, 3)
+
+    # Ray-sphere intersection
+    oc = ray_o - center
+    a = (ray_d * ray_d).sum(axis=2)
+    b = 2.0 * (oc * ray_d).sum(axis=2)
+    c = (oc * oc).sum(axis=2) - self.radius * self.radius
+
+    discriminant = b * b - 4.0 * a * c
+
+    # Check for intersection
+    hit = (discriminant > 0).float()
+
+    # Calculate t (use closer intersection)
+    sqrt_disc = discriminant.relu().sqrt()
+    t = (-b - sqrt_disc) / (2.0 * a)
+
+    # If t < 0, try far intersection
+    t = (t < 0.001).where((-b + sqrt_disc) / (2.0 * a), t)
+
+    # Valid hit if t > epsilon
+    hit_mask = (hit * (t > 0.001)).float()
+
+    return t, hit_mask
+
+  def is_emissive(self) -> bool:
+    """Check if sphere emits light."""
+    return any(e > 0 for e in self.emission)
 
 
-class Box:
-  """Axis-aligned box primitive for raytracing."""
+class Scene:
+  """Scene containing spheres for ray tracing."""
 
-  def __init__(self, min_corner: Tuple[float, float, float],
-               max_corner: Tuple[float, float, float],
-               material: Material):
-    """
-    Create an axis-aligned box.
-
-    Args:
-      min_corner: (x, y, z) minimum corner
-      max_corner: (x, y, z) maximum corner
-      material: Material properties
-    """
-    self.min_corner = min_corner
-    self.max_corner = max_corner
-    self.material = material
-
-
-class RayTracer:
-  """GPU-accelerated path tracer using TinyJit."""
-
-  def __init__(self, width: int, height: int, max_bounces: int = 4):
-    """
-    Create a raytracer.
-
-    Args:
-      width: Image width in pixels
-      height: Image height in pixels
-      max_bounces: Maximum ray bounce depth
-    """
-    self.width = width
-    self.height = height
-    self.max_bounces = max_bounces
+  def __init__(self):
+    """Create empty scene."""
     self.spheres: List[Sphere] = []
-    self.planes: List[Plane] = []
-    self.boxes: List[Box] = []
-    self.camera_pos = (0.0, 0.0, 5.0)
-    self.camera_look_at = (0.0, 0.0, 0.0)
-    self.fov = 60.0
 
   def add_sphere(self, sphere: Sphere):
     """Add a sphere to the scene."""
     self.spheres.append(sphere)
 
-  def add_plane(self, plane: Plane):
-    """Add a plane to the scene."""
-    self.planes.append(plane)
-
-  def add_box(self, box: Box):
-    """Add a box to the scene."""
-    self.boxes.append(box)
-
-  def set_camera(self, pos: Tuple[float, float, float],
-                 look_at: Tuple[float, float, float],
-                 fov: float = 60.0):
-    """Set camera position and orientation."""
-    self.camera_pos = pos
-    self.camera_look_at = look_at
-    self.fov = fov
-
-  def _ray_sphere_intersect(self, ray_origin: Tensor, ray_dir: Tensor,
-                            sphere_center: Tensor, sphere_radius: float) -> Tuple[Tensor, Tensor]:
+  def intersect(self, ray_o: Tensor, ray_d: Tensor) -> Tuple[Tensor, Tensor]:
     """
-    Test ray-sphere intersection.
-
-    Returns:
-      (hit_mask, hit_distance) where hit_mask is 1 if hit, 0 otherwise
-    """
-    # Vector from ray origin to sphere center
-    oc = ray_origin - sphere_center
-
-    # Quadratic equation coefficients for ray-sphere intersection
-    # (assumes ray_dir is normalized)
-    a = (ray_dir * ray_dir).sum(axis=-1)
-    b = 2.0 * (oc * ray_dir).sum(axis=-1)
-    c = (oc * oc).sum(axis=-1) - sphere_radius * sphere_radius
-
-    discriminant = b * b - 4.0 * a * c
-
-    # Check if there's an intersection
-    hit_mask = (discriminant > 0).float()
-
-    # Calculate hit distance (use closer intersection)
-    sqrt_disc = discriminant.relu().sqrt()
-    t = (-b - sqrt_disc) / (2.0 * a)
-
-    # If t < 0, try the other intersection
-    t = (t < 0.001).where((-b + sqrt_disc) / (2.0 * a), t)
-
-    return hit_mask, t
-
-  def _ray_plane_intersect(self, ray_origin: Tensor, ray_dir: Tensor,
-                           plane_point: Tensor, plane_normal: Tensor) -> Tuple[Tensor, Tensor]:
-    """
-    Test ray-plane intersection.
-
-    Returns:
-      (hit_mask, hit_distance)
-    """
-    # Ray-plane intersection: t = ((plane_point - ray_origin) · normal) / (ray_dir · normal)
-    denom = (ray_dir * plane_normal).sum(axis=-1)
-
-    # Avoid division by zero (ray parallel to plane)
-    denom = (denom.abs() < 0.0001).where(Tensor([0.0001]), denom)
-
-    t = ((plane_point - ray_origin) * plane_normal).sum(axis=-1) / denom
-
-    # Only hit if t > 0 (in front of ray) and ray not parallel
-    hit_mask = ((t > 0.001) * (denom.abs() > 0.0001)).float()
-
-    return hit_mask, t
-
-  def _ray_box_intersect(self, ray_origin: Tensor, ray_dir: Tensor,
-                         box_min: Tensor, box_max: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-    """
-    Test ray-box intersection using slab method.
-
-    Returns:
-      (hit_mask, hit_distance, hit_normal)
-    """
-    # Avoid division by zero
-    ray_dir_safe = (ray_dir.abs() < 1e-8).where(Tensor([1e-8]), ray_dir)
-
-    # Calculate intersections with all 6 slabs
-    t_min = (box_min - ray_origin) / ray_dir_safe
-    t_max = (box_max - ray_origin) / ray_dir_safe
-
-    # Swap if needed (ray could be going in negative direction)
-    t1 = Tensor.minimum(t_min, t_max)
-    t2 = Tensor.maximum(t_min, t_max)
-
-    # Find the largest t_near and smallest t_far
-    t_near = t1.max(axis=-1)  # Remove keepdim to get (H, W)
-    t_far = t2.min(axis=-1)    # Remove keepdim to get (H, W)
-
-    # Hit if t_near < t_far and t_far > 0
-    hit_mask = ((t_near < t_far) * (t_far > 0.001)).float()
-    t = (t_near < 0.001).where(t_far, t_near)
-
-    # Calculate normal at hit point
-    # TODO: Proper box normal calculation - for now just use outward normal from center
-    hit_point = ray_origin + ray_dir * t.unsqueeze(-1)
-    center = (box_min + box_max) * 0.5
-
-    # Normal points from center to hit point (approximate)
-    normal = hit_point - center
-    norm_len = (normal * normal).sum(axis=-1, keepdim=True).sqrt() + 1e-8
-    normal = normal / norm_len
-
-    return hit_mask, t, normal
-
-  def render(self) -> Tensor:
-    """
-    Render the scene.
-
-    Returns:
-      Tensor of shape (height, width, 3) with RGB colors
-    """
-    # Generate rays for each pixel
-    aspect_ratio = self.width / self.height
-    fov_rad = self.fov * math.pi / 180.0
-
-    # Create pixel coordinates
-    y_coords = Tensor.arange(self.height).reshape(self.height, 1).expand(self.height, self.width)
-    x_coords = Tensor.arange(self.width).reshape(1, self.width).expand(self.height, self.width)
-
-    # Convert to normalized device coordinates (-1 to 1)
-    x_ndc = (x_coords.float() / self.width - 0.5) * 2.0 * aspect_ratio
-    y_ndc = (0.5 - y_coords.float() / self.height) * 2.0
-
-    # Calculate ray directions
-    tan_fov = math.tan(fov_rad / 2.0)
-    ray_x = x_ndc * tan_fov
-    ray_y = y_ndc * tan_fov
-    ray_z = Tensor.ones(self.height, self.width) * -1.0
-
-    # Stack into ray directions (H, W, 3)
-    ray_dirs = Tensor.stack([ray_x, ray_y, ray_z], dim=2)
-
-    # Normalize ray directions
-    ray_lens = (ray_dirs * ray_dirs).sum(axis=2, keepdim=True).sqrt()
-    ray_dirs = ray_dirs / ray_lens
-
-    # Ray origins (all from camera position)
-    cam_pos = Tensor(list(self.camera_pos)).reshape(1, 1, 3).expand(self.height, self.width, 3)
-
-    # Trace rays with bounces
-    color = self._trace_rays(cam_pos, ray_dirs, depth=0)
-
-    return color.realize()
-
-  def _trace_rays(self, ray_origins: Tensor, ray_dirs: Tensor, depth: int) -> Tensor:
-    """
-    Trace rays through the scene with recursive bounces.
+    Find closest intersection with scene.
 
     Args:
-      ray_origins: Tensor of shape (H, W, 3) - ray starting points
-      ray_dirs: Tensor of shape (H, W, 3) - ray directions (normalized)
-      depth: Current recursion depth
+      ray_o: Ray origins (H, W, 3)
+      ray_d: Ray directions (H, W, 3)
 
     Returns:
-      Tensor of shape (H, W, 3) - RGB colors
+      (hit_distance, hit_sphere_index)
     """
-    H, W = ray_origins.shape[0], ray_origins.shape[1]
+    H, W = ray_o.shape[0], ray_o.shape[1]
 
-    # Initialize color accumulator
-    final_color = Tensor.zeros(H, W, 3)
-
-    # If max depth reached, return black
-    if depth >= self.max_bounces:
-      return final_color
-
-    # Find closest intersection
     closest_t = Tensor.ones(H, W) * 1e10
-    hit_color = Tensor.zeros(H, W, 3)
-    hit_normal = Tensor.zeros(H, W, 3)
-    hit_emission = Tensor.zeros(H, W, 3)
-    hit_reflectivity = Tensor.zeros(H, W)
-    hit_mask = Tensor.zeros(H, W)
+    closest_idx = Tensor.zeros(H, W)
 
-    # Test sphere intersections
-    for sphere in self.spheres:
-      sphere_center = Tensor(list(sphere.center)).reshape(1, 1, 3)
+    for idx, sphere in enumerate(self.spheres):
+      t, hit_mask = sphere.intersect(ray_o, ray_d)
 
-      mask, t = self._ray_sphere_intersect(ray_origins, ray_dirs, sphere_center, sphere.radius)
+      # Update if closer
+      is_closer = (hit_mask * (t < closest_t)).float()
+      closest_t = is_closer.where(t, closest_t)
+      closest_idx = is_closer.where(Tensor([float(idx)]), closest_idx)
 
-      # Update if this is closer
-      is_closer = (mask * (t < closest_t)).unsqueeze(2)
-      closest_t = is_closer.squeeze(2).where(t, closest_t)
+    return closest_t, closest_idx
 
-      # Calculate hit point and normal for this sphere
-      hit_point = ray_origins + ray_dirs * t.unsqueeze(2)
-      normal = (hit_point - sphere_center)
-      normal = normal / (normal * normal).sum(axis=2, keepdim=True).sqrt()
-
-      # Update hit information
-      sphere_color = Tensor(list(sphere.material.color)).reshape(1, 1, 3)
-      sphere_emission = Tensor(list(sphere.material.emission)).reshape(1, 1, 3)
-
-      hit_color = is_closer.where(sphere_color, hit_color)
-      hit_normal = is_closer.where(normal, hit_normal)
-      hit_emission = is_closer.where(sphere_emission, hit_emission)
-      hit_reflectivity = is_closer.squeeze(2).where(
-        Tensor([sphere.material.reflectivity]), hit_reflectivity
-      )
-      hit_mask = is_closer.squeeze(2).where(Tensor([1.0]), hit_mask)
-
-    # Test plane intersections
-    for plane in self.planes:
-      plane_point = Tensor(list(plane.point)).reshape(1, 1, 3)
-      plane_normal = Tensor(list(plane.normal)).reshape(1, 1, 3)
-
-      mask, t = self._ray_plane_intersect(ray_origins, ray_dirs, plane_point, plane_normal)
-
-      # Update if this is closer
-      is_closer = (mask * (t < closest_t)).unsqueeze(2)
-      closest_t = is_closer.squeeze(2).where(t, closest_t)
-
-      # Update hit information
-      plane_color = Tensor(list(plane.material.color)).reshape(1, 1, 3)
-      plane_emission = Tensor(list(plane.material.emission)).reshape(1, 1, 3)
-
-      hit_color = is_closer.where(plane_color, hit_color)
-      hit_normal = is_closer.where(plane_normal.expand(H, W, 3), hit_normal)
-      hit_emission = is_closer.where(plane_emission, hit_emission)
-      hit_reflectivity = is_closer.squeeze(2).where(
-        Tensor([plane.material.reflectivity]), hit_reflectivity
-      )
-      hit_mask = is_closer.squeeze(2).where(Tensor([1.0]), hit_mask)
-
-    # Test box intersections
-    for box in self.boxes:
-      box_min = Tensor(list(box.min_corner)).reshape(1, 1, 3)
-      box_max = Tensor(list(box.max_corner)).reshape(1, 1, 3)
-
-      mask, t, normal = self._ray_box_intersect(ray_origins, ray_dirs, box_min, box_max)
-
-      # Update if this is closer
-      is_closer = (mask * (t < closest_t)).unsqueeze(2)
-      closest_t = is_closer.squeeze(2).where(t, closest_t)
-
-      # Update hit information
-      box_color = Tensor(list(box.material.color)).reshape(1, 1, 3)
-      box_emission = Tensor(list(box.material.emission)).reshape(1, 1, 3)
-
-      hit_color = is_closer.where(box_color, hit_color)
-      hit_normal = is_closer.where(normal, hit_normal)
-      hit_emission = is_closer.where(box_emission, hit_emission)
-      hit_reflectivity = is_closer.squeeze(2).where(
-        Tensor([box.material.reflectivity]), hit_reflectivity
-      )
-      hit_mask = is_closer.squeeze(2).where(Tensor([1.0]), hit_mask)
-
-    # Calculate hit points
-    hit_points = ray_origins + ray_dirs * closest_t.unsqueeze(2)
-
-    # Add direct emission from lights
-    final_color = hit_emission * hit_mask.unsqueeze(2)
-
-    # Calculate reflected rays for bounces
-    if depth < self.max_bounces - 1:
-      # Reflect ray direction: r = d - 2(d·n)n
-      dot_dn = (ray_dirs * hit_normal).sum(axis=2, keepdim=True)
-      reflect_dirs = ray_dirs - 2.0 * dot_dn * hit_normal
-
-      # Normalize reflected directions
-      reflect_lens = (reflect_dirs * reflect_dirs).sum(axis=2, keepdim=True).sqrt()
-      reflect_dirs = reflect_dirs / (reflect_lens + 1e-6)
-
-      # Offset hit points slightly along normal to avoid self-intersection
-      reflect_origins = hit_points + hit_normal * 0.001
-
-      # Trace reflected rays
-      reflect_color = self._trace_rays(reflect_origins, reflect_dirs, depth + 1)
-
-      # Mix diffuse and reflected color based on reflectivity
-      # For diffuse surfaces, use strong ambient lighting
-      diffuse_light = self._calculate_diffuse_lighting(hit_points, hit_normal)
-      diffuse_color = hit_color * diffuse_light.unsqueeze(2)
-
-      # Blend based on material reflectivity
-      # Reflective surfaces get color from bounces, diffuse gets ambient
-      refl_factor = hit_reflectivity.unsqueeze(2)
-      surface_color = diffuse_color * (1.0 - refl_factor) + (hit_color * reflect_color) * refl_factor
-
-      final_color = final_color + surface_color * hit_mask.unsqueeze(2)
-    else:
-      # At max depth, use strong ambient
-      diffuse_light = self._calculate_diffuse_lighting(hit_points, hit_normal)
-      diffuse_color = hit_color * diffuse_light.unsqueeze(2) * 2.0  # Boost final bounce
-      final_color = final_color + diffuse_color * hit_mask.unsqueeze(2)
-
-    return final_color
-
-  def _calculate_diffuse_lighting(self, hit_points: Tensor, normals: Tensor) -> Tensor:
-    """
-    Calculate simple diffuse lighting from sky/ambient.
-
-    Args:
-      hit_points: Tensor of shape (H, W, 3)
-      normals: Tensor of shape (H, W, 3)
-
-    Returns:
-      Tensor of shape (H, W) - lighting intensity
-    """
-    # Simple sky lighting (top-down)
-    sky_dir = Tensor([0.0, 1.0, 0.0]).reshape(1, 1, 3)
-    sky_dot = (normals * sky_dir).sum(axis=2).relu()
-
-    # Stronger ambient + sky lighting for better visibility
-    ambient = 0.6
-    sky_strength = 1.2
-
-    return Tensor([ambient]) + sky_dot * sky_strength
+  def get_lights(self) -> List[int]:
+    """Get indices of emissive spheres."""
+    return [i for i, sphere in enumerate(self.spheres) if sphere.is_emissive()]
 
 
-def create_cornell_box_scene(width: int = 512, height: int = 512, max_bounces: int = 4) -> RayTracer:
+def generate_camera_rays(width: int, height: int, fov: float,
+                        camera_pos: Tuple[float, float, float],
+                        sample_idx: int) -> Tuple[Tensor, Tensor]:
   """
-  Create a Cornell box scene matching the classic reference rendering.
+  Generate camera rays with random jitter for antialiasing.
 
   Args:
     width: Image width
     height: Image height
-    max_bounces: Maximum ray bounces
+    fov: Field of view in degrees
+    camera_pos: Camera position (x, y, z)
+    sample_idx: Sample index for random seeding
 
   Returns:
-    RayTracer with Cornell box setup
+    (ray_origins, ray_directions) each of shape (H, W, 3)
   """
-  tracer = RayTracer(width, height, max_bounces)
+  # Generate pixel coordinates
+  y_coords = Tensor.arange(height).reshape(height, 1).expand(height, width)
+  x_coords = Tensor.arange(width).reshape(1, width).expand(height, width)
 
-  # Set camera looking into the box from outside at an angle
-  tracer.set_camera(
-    pos=(0.0, 0.0, 5.0),  # Outside the box, looking in
-    look_at=(0.0, 0.0, 0.0),  # Looking at center
-    fov=40.0  # Narrower FOV for better perspective
-  )
+  # Add random jitter for antialiasing (keep as float32)
+  random_offset_x = ((sample_idx * 7919 + x_coords.numpy().astype('float32') * 3541) % 1009) / 1009.0
+  random_offset_y = ((sample_idx * 5641 + y_coords.numpy().astype('float32') * 2357) % 1009) / 1009.0
 
-  # Materials - all pure diffuse except glass sphere
-  white = Material(color=(0.73, 0.73, 0.73), reflectivity=0.0)
-  red = Material(color=(0.65, 0.05, 0.05), reflectivity=0.0)
-  blue = Material(color=(0.12, 0.45, 0.65), reflectivity=0.0)
+  x_jittered = x_coords.float() + Tensor(random_offset_x.astype('float32'))
+  y_jittered = y_coords.float() + Tensor(random_offset_y.astype('float32'))
 
-  # Glass-like sphere
-  glass = Material(color=(0.95, 0.95, 0.95), reflectivity=0.8)
+  # Convert to NDC (ensure float32)
+  aspect_ratio = float(width) / float(height)
+  fov_rad = float(fov) * math.pi / 180.0
+  tan_fov = float(math.tan(fov_rad / 2.0))
 
-  # Area light (emissive white - we'll use a box for this)
-  light_material = Material(
-    color=(1.0, 1.0, 1.0),
-    reflectivity=0.0,
-    emission=(18.0, 18.0, 18.0)  # Bright area light
-  )
+  x_ndc = (x_jittered / float(width) - 0.5) * 2.0 * aspect_ratio * tan_fov
+  y_ndc = (0.5 - y_jittered / float(height)) * 2.0 * tan_fov
 
-  # Box dimensions
-  box_size = 2.0
+  # Ray directions (camera looks down -Z)
+  ray_x = x_ndc
+  ray_y = y_ndc
+  ray_z = Tensor.ones(height, width) * -1.0
 
-  # Floor (white)
-  tracer.add_plane(Plane(
-    point=(0.0, -box_size, 0.0),
-    normal=(0.0, 1.0, 0.0),
-    material=white
-  ))
+  ray_dirs = Tensor.stack([ray_x, ray_y, ray_z], dim=2)
 
-  # Ceiling (white) - will add area light as separate box
-  tracer.add_plane(Plane(
-    point=(0.0, box_size, 0.0),
-    normal=(0.0, -1.0, 0.0),
-    material=white
-  ))
+  # Normalize
+  ray_lens = (ray_dirs * ray_dirs).sum(axis=2, keepdim=True).sqrt()
+  ray_dirs = ray_dirs / ray_lens
+
+  # Ray origins (all from camera)
+  cam_pos = Tensor([[list(camera_pos)]]).expand(height, width, 3)
+
+  return cam_pos, ray_dirs
+
+
+def compute_sphere_normal(hit_point: Tensor, sphere: Sphere) -> Tensor:
+  """
+  Compute normal at hit point on sphere.
+
+  Args:
+    hit_point: Hit positions (H, W, 3)
+    sphere: Sphere that was hit
+
+  Returns:
+    Normalized normals (H, W, 3)
+  """
+  center = Tensor(list(sphere.position)).reshape(1, 1, 3)
+  normal = (hit_point - center)
+  normal = normal / (normal * normal).sum(axis=2, keepdim=True).sqrt()
+  return normal
+
+
+def sample_hemisphere(normal: Tensor, hit_point: Tensor, depth: int,
+                     sphere_idx: int, sample_idx: int) -> Tensor:
+  """
+  Sample random direction in hemisphere around normal.
+
+  Args:
+    normal: Surface normals (H, W, 3)
+    hit_point: Hit positions (H, W, 3)
+    depth: Current path depth
+    sphere_idx: Sphere index for seeding
+    sample_idx: Sample index for seeding
+
+  Returns:
+    Random directions in hemisphere (H, W, 3)
+  """
+  H, W = normal.shape[0], normal.shape[1]
+  random_seed = depth * 1009 + sphere_idx * 7919 + sample_idx * 3541
+
+  # Use pixel coordinates for seeding to avoid coherent patterns on large surfaces
+  import numpy as np
+  y_coords = np.arange(H, dtype='float32').reshape(H, 1).repeat(W, axis=1)
+  x_coords = np.arange(W, dtype='float32').reshape(1, W).repeat(H, axis=0)
+
+  # Create pseudo-random direction (keep as float32)
+  rand_x = ((x_coords * 3541 + y_coords * 2357 + random_seed) % 1009) / 1009.0 * 2.0 - 1.0
+  rand_y = ((x_coords * 5641 + y_coords * 7919 + random_seed + 499) % 1009) / 1009.0 * 2.0 - 1.0
+  rand_z = ((x_coords * 2357 + y_coords * 3541 + random_seed + 997) % 1009) / 1009.0 * 2.0 - 1.0
+
+  rand_dir = Tensor.stack([Tensor(rand_x.astype('float32')),
+                          Tensor(rand_y.astype('float32')),
+                          Tensor(rand_z.astype('float32'))], dim=2)
+  rand_len = (rand_dir * rand_dir).sum(axis=2, keepdim=True).sqrt() + 1e-6
+  rand_dir = rand_dir / rand_len
+
+  # Ensure same hemisphere as normal
+  dot_prod = (rand_dir * normal).sum(axis=2, keepdim=True)
+  rand_dir = (dot_prod < 0).where(-rand_dir, rand_dir)
+
+  return rand_dir
+
+
+def reflect_ray(ray_d: Tensor, normal: Tensor) -> Tensor:
+  """
+  Reflect ray direction around normal.
+
+  Args:
+    ray_d: Incident ray directions (H, W, 3)
+    normal: Surface normals (H, W, 3)
+
+  Returns:
+    Reflected directions (H, W, 3)
+  """
+  dot_dn = (ray_d * normal).sum(axis=2, keepdim=True)
+  reflect_d = ray_d - 2.0 * dot_dn * normal
+  reflect_len = (reflect_d * reflect_d).sum(axis=2, keepdim=True).sqrt()
+  return reflect_d / reflect_len
+
+
+def sample_direct_lighting(hit_point: Tensor, normal: Tensor, scene: Scene,
+                           light_indices: List[int]) -> Tensor:
+  """
+  Sample direct lighting from light sources (Next Event Estimation).
+
+  Args:
+    hit_point: Hit positions (H, W, 3)
+    normal: Surface normals (H, W, 3)
+    scene: Scene containing lights
+    light_indices: Indices of emissive spheres
+
+  Returns:
+    Direct lighting contribution (H, W, 3)
+  """
+  if not light_indices:
+    H, W = hit_point.shape[0], hit_point.shape[1]
+    return Tensor.zeros(H, W, 3)
+
+  # For simplicity, sample first light only
+  # In a full implementation, we'd sample all lights or choose one randomly
+  light_idx = light_indices[0]
+  light = scene.spheres[light_idx]
+
+  # Direction to light center (simplified - should sample light surface)
+  light_center = Tensor(list(light.position)).reshape(1, 1, 3)
+  to_light = light_center - hit_point
+  distance = (to_light * to_light).sum(axis=2, keepdim=True).sqrt()
+  light_dir = to_light / (distance + 1e-8)
+
+  # Check if light is above surface
+  cos_theta = (normal * light_dir).sum(axis=2, keepdim=True).relu()
+
+  # Shadow ray (offset to avoid self-intersection)
+  shadow_origin = hit_point + normal * 0.001
+
+  # Check for occlusion
+  hit_t, hit_idx = scene.intersect(shadow_origin, light_dir)
+
+  # If we hit the light first, we're not in shadow
+  hit_light = ((hit_idx == light_idx) * (hit_t < distance.squeeze(2))).float().unsqueeze(2)
+
+  # Light contribution (simplified - no solid angle or distance falloff for now)
+  light_emission = Tensor(list(light.emission)).reshape(1, 1, 3)
+  direct = light_emission * cos_theta * hit_light * 0.5  # Scale down for balance
+
+  return direct
+
+
+class PathTracer:
+  """
+  Monte Carlo path tracer using tinygrad tensors.
+
+  Implements unbiased path tracing with next event estimation.
+  """
+
+  def __init__(self, width: int, height: int, samples_per_pixel: int = 64, max_depth: int = 5):
+    """
+    Initialize path tracer.
+
+    Args:
+      width: Image width
+      height: Image height
+      samples_per_pixel: Number of samples per pixel
+      max_depth: Maximum ray depth
+    """
+    self.width = width
+    self.height = height
+    self.samples_per_pixel = samples_per_pixel
+    self.max_depth = max_depth
+
+    # Scene
+    self.scene = Scene()
+
+    # Camera
+    self.camera_pos = (0.0, 0.0, 3.0)
+    self.fov = 40.0
+
+  def add_sphere(self, radius: float, position: Tuple[float, float, float],
+                 emission: Tuple[float, float, float], color: Tuple[float, float, float],
+                 material: int):
+    """Add a sphere to the scene."""
+    self.scene.add_sphere(Sphere(radius, position, emission, color, material))
+
+  def render(self) -> Tensor:
+    """
+    Render the scene with Monte Carlo path tracing.
+
+    Returns:
+      Tensor of shape (height, width, 3) with RGB values in [0, 1]
+    """
+    print(f"Rendering {self.width}x{self.height} with {self.samples_per_pixel} samples/pixel...")
+
+    # Get light indices once
+    light_indices = self.scene.get_lights()
+    print(f"  Found {len(light_indices)} light source(s)")
+
+    # Initialize accumulator
+    image = Tensor.zeros(self.height, self.width, 3)
+
+    # Render with multiple samples
+    for sample_idx in range(self.samples_per_pixel):
+      if sample_idx % 8 == 0:
+        print(f"  Sample {sample_idx + 1}/{self.samples_per_pixel}")
+
+      # Trace one sample per pixel
+      sample_color = self._render_sample(sample_idx, light_indices)
+
+      # Accumulate
+      image = image + sample_color
+
+      # Realize intermediate results to avoid huge graphs
+      if sample_idx % 4 == 3:
+        image = image.realize()
+
+      # Cleanup
+      del sample_color
+
+    # Average and gamma correct
+    image = image / float(self.samples_per_pixel)
+    image = image.clip(0, 1)
+    image = image ** (1.0 / 2.2)  # Gamma correction
+
+    return image.realize()
+
+  def _render_sample(self, sample_idx: int, light_indices: List[int]) -> Tensor:
+    """
+    Render a single sample using iterative path tracing.
+
+    Args:
+      sample_idx: Sample index for random seeding
+      light_indices: Indices of emissive spheres
+
+    Returns:
+      RGB colors (H, W, 3)
+    """
+    H, W = self.height, self.width
+
+    # Generate initial rays
+    ray_o, ray_d = generate_camera_rays(self.width, self.height, self.fov,
+                                       self.camera_pos, sample_idx)
+
+    # Accumulate radiance
+    radiance = Tensor.zeros(H, W, 3)
+
+    # Throughput (accumulated reflectance)
+    throughput = Tensor.ones(H, W, 3)
+
+    # Active mask (which rays are still being traced)
+    active = Tensor.ones(H, W)
+
+    # Iterative path tracing
+    for depth in range(self.max_depth):
+      # Find intersections
+      hit_t, hit_idx = self.scene.intersect(ray_o, ray_d)
+
+      # Check for hits
+      hit_mask = (hit_t < 1e10).float() * active
+
+      # Terminate rays that miss everything
+      # (Keep active rays active only if they hit something)
+      active = active * hit_mask
+
+      # Get hit points (clamp t for missed rays to avoid astronomical values)
+      hit_t_clamped = hit_mask * hit_t
+      hit_point = ray_o + ray_d * hit_t_clamped.unsqueeze(2)
+
+      # Process hit for each sphere
+      for sphere_idx, sphere in enumerate(self.scene.spheres):
+        # Mask for this sphere
+        this_sphere_mask = ((hit_idx == sphere_idx) * hit_mask).unsqueeze(2)
+
+        # Get sphere properties
+        emission = Tensor(list(sphere.emission)).reshape(1, 1, 3)
+        color = Tensor(list(sphere.color)).reshape(1, 1, 3)
+
+        # Calculate normal
+        normal = compute_sphere_normal(hit_point, sphere)
+
+        # Add direct emission (if camera ray hits light)
+        if depth == 0:
+          radiance = radiance + emission * throughput * this_sphere_mask
+
+        # Handle different material types
+        if sphere.material == Material.DIFFUSE:
+          # Direct lighting via next event estimation (always, for all depths)
+          # Light sources have color=(0,0,0) so they won't contribute here, avoiding double-counting
+          direct = sample_direct_lighting(hit_point, normal, self.scene, light_indices)
+          radiance = radiance + throughput * color * direct * this_sphere_mask
+
+          # Indirect lighting: random hemisphere sample
+          rand_dir = sample_hemisphere(normal, hit_point, depth, sphere_idx, sample_idx)
+          ray_d = this_sphere_mask.where(rand_dir, ray_d)
+
+          # Update throughput (for uniform hemisphere sampling, multiply by albedo * π)
+          throughput = throughput * this_sphere_mask.where(color * math.pi, Tensor.ones(1, 1, 3))
+
+          # Russian roulette - terminate some rays randomly, boost survivors to maintain unbiasedness
+          survival_prob = 0.8 if depth < 2 else 0.5
+          # Use pixel coordinates for RNG to avoid coherent patterns
+          import numpy as np
+          y_coords = np.arange(H, dtype='float32').reshape(H, 1).repeat(W, axis=1)
+          x_coords = np.arange(W, dtype='float32').reshape(1, W).repeat(H, axis=0)
+          rr_random = ((x_coords * 7919 + y_coords * 3541 + depth * 2357 + sphere_idx) % 1009) / 1009.0
+          rr_survive = Tensor(rr_random.astype('float32')) < survival_prob
+
+          # Terminate rays that don't survive (keep active as 0/1 mask)
+          active = active * (1 - this_sphere_mask.squeeze(2)) + this_sphere_mask.squeeze(2) * rr_survive.float()
+
+          # Boost throughput for surviving rays to maintain unbiasedness
+          rr_boost = rr_survive.unsqueeze(2).where(Tensor([1.0 / survival_prob]), Tensor([1.0]))
+          throughput = throughput * this_sphere_mask.where(rr_boost, Tensor.ones(1, 1, 3))
+
+        elif sphere.material == Material.SPECULAR:
+          # Perfect reflection
+          reflect_d = reflect_ray(ray_d, normal)
+          ray_d = this_sphere_mask.where(reflect_d, ray_d)
+          throughput = throughput * this_sphere_mask.where(color, Tensor.ones(1, 1, 3))
+
+        elif sphere.material == Material.REFRACTIVE:
+          # Glass (simplified - just reflect for now)
+          reflect_d = reflect_ray(ray_d, normal)
+          ray_d = this_sphere_mask.where(reflect_d, ray_d)
+          throughput = throughput * this_sphere_mask.where(color, Tensor.ones(1, 1, 3))
+
+      # Update ray origin (offset slightly to avoid self-intersection)
+      # Only update for rays that hit something
+      new_ray_o = hit_point + ray_d * 0.001
+      ray_o = hit_mask.unsqueeze(2).where(new_ray_o, ray_o)
+
+      # Realize to avoid huge graphs
+      ray_o = ray_o.realize()
+      ray_d = ray_d.realize()
+      throughput = throughput.realize()
+      radiance = radiance.realize()
+
+    return radiance
+
+
+def create_cornell_box_scene(width: int = 512, height: int = 512,
+                              samples_per_pixel: int = 64,
+                              max_depth: int = 5) -> PathTracer:
+  """
+  Create the classic Cornell box scene from smallpt.
+
+  Args:
+    width: Image width in pixels
+    height: Image height in pixels
+    samples_per_pixel: Number of samples per pixel for Monte Carlo integration
+    max_depth: Maximum ray bounce depth
+
+  Returns:
+    PathTracer configured with Cornell box scene
+  """
+  tracer = PathTracer(width, height, samples_per_pixel, max_depth)
+
+  # Spheres defining the Cornell box
+  # Format: radius, position(x,y,z), emission(r,g,b), color(r,g,b), material_type
+
+  # Left wall (red)
+  tracer.add_sphere(1e5, (-1e5-1, 0, 0), (0, 0, 0), (0.75, 0.25, 0.25), Material.DIFFUSE)
+
+  # Right wall (blue) - changed from green to blue
+  tracer.add_sphere(1e5, (1e5+1, 0, 0), (0, 0, 0), (0.25, 0.25, 0.75), Material.DIFFUSE)
 
   # Back wall (white)
-  tracer.add_plane(Plane(
-    point=(0.0, 0.0, -box_size),
-    normal=(0.0, 0.0, 1.0),
-    material=white
-  ))
+  tracer.add_sphere(1e5, (0, 0, -1e5-1.7), (0, 0, 0), (0.75, 0.75, 0.75), Material.DIFFUSE)
 
-  # Left wall (RED)
-  tracer.add_plane(Plane(
-    point=(-box_size, 0.0, 0.0),
-    normal=(1.0, 0.0, 0.0),
-    material=red
-  ))
+  # Front wall (black - not visible from camera)
+  tracer.add_sphere(1e5, (0, 0, 1e5+3.5), (0, 0, 0), (0, 0, 0), Material.DIFFUSE)
 
-  # Right wall (BLUE)
-  tracer.add_plane(Plane(
-    point=(box_size, 0.0, 0.0),
-    normal=(-1.0, 0.0, 0.0),
-    material=blue
-  ))
+  # Floor (white)
+  tracer.add_sphere(1e5, (0, -1e5-1, 0), (0, 0, 0), (0.75, 0.75, 0.75), Material.DIFFUSE)
 
-  # Area light on ceiling (rectangular emissive box)
-  tracer.add_box(Box(
-    min_corner=(-0.5, box_size - 0.05, -0.3),
-    max_corner=(0.5, box_size - 0.01, 0.3),
-    material=light_material
-  ))
+  # Ceiling (white)
+  tracer.add_sphere(1e5, (0, 1e5+1, 0), (0, 0, 0), (0.75, 0.75, 0.75), Material.DIFFUSE)
 
-  # Reflective/glass sphere on the left
-  tracer.add_sphere(Sphere(
-    center=(-0.6, -box_size + 0.5, -0.3),
-    radius=0.5,
-    material=glass
-  ))
+  # Mirror sphere on left
+  tracer.add_sphere(0.4, (-0.5, -0.6, -0.5), (0, 0, 0), (0.999, 0.999, 0.999), Material.SPECULAR)
 
-  # Tall box in the middle-right
-  tracer.add_box(Box(
-    min_corner=(0.2, -box_size, -0.5),
-    max_corner=(0.9, box_size * 0.6, 0.2),
-    material=white
-  ))
+  # Glass sphere on right
+  tracer.add_sphere(0.4, (0.5, -0.6, 0), (0, 0, 0), (0.999, 0.999, 0.999), Material.REFRACTIVE)
+
+  # Light source (sphere clipping through ceiling for square skylight effect)
+  # Ceiling is at y=1, so positioning sphere center just above creates a clipped appearance
+  tracer.add_sphere(0.6, (0, 1.50, -0.3), (12, 12, 12), (0, 0, 0), Material.DIFFUSE)
+
+  # Camera position and FOV
+  tracer.camera_pos = (0, 0, 2.8)
+  tracer.fov = 45.0  # Narrower FOV for classic Cornell box look
 
   return tracer

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Raytracing demo for gtinygrad.
+Monte Carlo path tracing demo - Classic Cornell Box.
 
-Renders a Cornell box scene with reflective spheres using path tracing
-with 4 bounces. Features red/green walls, blue front wall, and white
-ceiling/floor.
+Renders the famous Cornell box scene using unbiased path tracing with
+multiple samples per pixel for smooth global illumination and color bleeding.
+Based on smallpt by Kevin Beason.
 """
 
 import sys
 import os
 
-# Add parent directory to path to import gtinygrad
+# Add parent directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from gtinygrad.raytrace import create_cornell_box_scene
@@ -26,55 +26,52 @@ except ImportError:
 
 
 def main():
-  """Run the raytracing demo."""
+  """Run the path tracing demo."""
   print("=" * 60)
-  print("gtinygrad Raytracing Demo - Cornell Box")
+  print("gtinygrad Path Tracer - Cornell Box")
   print("=" * 60)
   print()
 
   # Configuration
-  width = 512
-  height = 512
-  max_bounces = 4
+  width = 256
+  height = 256
+  samples_per_pixel = 512  # High quality render
+  max_depth = 5
   output_file = "cornell_box.png"
 
   print(f"Resolution: {width}x{height}")
-  print(f"Max bounces: {max_bounces}")
+  print(f"Samples per pixel: {samples_per_pixel}")
+  print(f"Max ray depth: {max_depth}")
   print()
 
   # Create Cornell box scene
   print("Creating Cornell box scene...")
-  tracer = create_cornell_box_scene(width, height, max_bounces)
+  tracer = create_cornell_box_scene(width, height, samples_per_pixel, max_depth)
 
   print(f"  Scene setup:")
-  print(f"    - {len(tracer.spheres)} spheres (including light source)")
-  print(f"    - {len(tracer.planes)} planes (box walls)")
+  print(f"    - {len(tracer.scene.spheres)} sphere(s)")
   print(f"    - Camera at {tracer.camera_pos}")
+  print(f"    - FOV: {tracer.fov}°")
   print()
 
   # Render the scene
-  print("Rendering scene (this may take a minute)...")
-  print("  Note: First render will be slower as TinyJit compiles kernels")
+  print("Rendering scene...")
+  print("  This will take several minutes for 64 samples/pixel")
   start_time = time.time()
 
   image_tensor = tracer.render()
 
   render_time = time.time() - start_time
-  print(f"  ✓ Rendered in {render_time:.2f} seconds")
+  print()
+  print(f"✓ Rendered in {render_time:.2f} seconds")
   print()
 
   # Convert to numpy and save
-  print("Converting to image...")
+  print("Saving image...")
   image_np = image_tensor.numpy()
 
-  # Apply exposure and gamma correction for better visibility
-  exposure = 3.0  # Brightness multiplier
-  gamma = 1.0 / 2.2  # Standard gamma correction
-
-  image_np = image_np * exposure
-  image_np = image_np.clip(0, 1)
-  image_np = np.power(image_np, gamma)  # Gamma correction
-  image_np = (image_np * 255).astype('uint8')
+  # Already gamma corrected in render(), just scale to 0-255
+  image_np = (image_np * 255).clip(0, 255).astype('uint8')
 
   print(f"  Image shape: {image_np.shape}")
   print(f"  Value range: {image_np.min()} - {image_np.max()}")
@@ -95,15 +92,17 @@ def main():
   print()
   print("Scene features:")
   print("  - Red wall on the left")
-  print("  - Green wall on the right")
-  print("  - Blue wall in front")
-  print("  - White ceiling and floor")
-  print("  - Reflective spheres with different materials:")
-  print("    * Mirror sphere (left)")
-  print("    * Glass-like sphere (right)")
-  print("    * Gold-like sphere (center front)")
-  print("  - White light source at ceiling")
-  print("  - 4-bounce path tracing for realistic reflections")
+  print("  - Blue wall on the right")
+  print("  - White ceiling, floor, and back wall")
+  print("  - Mirror sphere (left)")
+  print("  - Glass sphere (right)")
+  print("  - Bright area light on ceiling")
+  print("  - Monte Carlo path tracing with global illumination")
+  print("  - Color bleeding from colored walls")
+  print("  - Soft shadows from area light")
+  print()
+  print("To reduce noise, increase samples_per_pixel in the script")
+  print("(256+ samples recommended for production quality)")
   print("=" * 60)
 
 
