@@ -1,1 +1,0 @@
-"""BSDF implementations (placeholder)."""

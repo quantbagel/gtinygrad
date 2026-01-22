@@ -1,5 +1,3 @@
-"""Utility helpers for ray tracing (compatibility layer)."""
-
 from gtinygrad.render.sampling.camera import generate_camera_rays_jit
 from gtinygrad.render.sampling.hemisphere import sample_hemisphere_jit
 from gtinygrad.render.sampling.lighting import sample_direct_lighting

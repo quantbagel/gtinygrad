@@ -1,1 +1,0 @@
-"""Sampling utilities for rendering."""

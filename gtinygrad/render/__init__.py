@@ -1,1 +1,0 @@
-"""Rendering components for gtinygrad."""
