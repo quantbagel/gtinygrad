@@ -7,7 +7,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from gtinygrad.raytrace import create_cornell_box_scene
+from gtinygrad.scene import create_cornell_box_scene
 
 # Optimized parameters for speed
 width = 256
@@ -16,7 +16,7 @@ samples_per_pixel = 2048
 max_depth = 3  # Reduced from 5 for 50% speedup, minimal quality loss
 
 # Create scene
-tracer = create_cornell_box_scene(width, height, samples_per_pixel, max_depth, quiet=True)
+tracer = create_cornell_box_scene(width, height, samples_per_pixel, max_depth)
 
 # Render
 start = time.time()
