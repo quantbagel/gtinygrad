@@ -7,6 +7,7 @@ but using a simpler hash-based approach for tinygrad compatibility.
 
 import numpy as np
 from typing import Tuple
+from tinygrad.tensor import Tensor
 
 
 def hash_combine(*values: int) -> int:
@@ -117,6 +118,27 @@ def sample_uniform_1d_batch(width: int, height: int, sample_idx: int, dimension:
       result[y, x] = (h & 0xFFFFFF) / float(0x1000000)
 
   return result
+
+
+def sample_uniform_tensor(width: int, height: int, sample_seed: Tensor, dimension: int) -> Tensor:
+  """
+  Generate 1D uniform random samples for all pixels using tensor ops.
+
+  Args:
+    width: Image width
+    height: Image height
+    sample_seed: Tensor seed (scalar)
+    dimension: Dimension index
+
+  Returns:
+    Tensor of shape (height, width) with random values in [0, 1)
+  """
+  y_coords = Tensor.arange(height).reshape(height, 1).expand(height, width)
+  x_coords = Tensor.arange(width).reshape(1, width).expand(height, width)
+
+  seed = (x_coords + y_coords * 57 + sample_seed * 131 + dimension * 17).float()
+  noise = seed.sin() * 43758.5453
+  return noise - noise.floor()
 
 
 def sample_hemisphere_direction(width: int, height: int, sample_idx: int, dimension: int) -> np.ndarray:

@@ -9,20 +9,31 @@ Based on smallpt by Kevin Beason.
 
 import sys
 import os
+import time
+import argparse
 
 # Add parent directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from gtinygrad.raytrace import create_cornell_box_scene
-import time
 
 try:
   from PIL import Image
-  import numpy as np
   HAS_PIL = True
 except ImportError:
   HAS_PIL = False
   print("Warning: PIL not available. Install with: pip install Pillow")
+
+
+def parse_args():
+  parser = argparse.ArgumentParser(description="gtinygrad Path Tracer - Cornell Box")
+  parser.add_argument("--width", type=int, default=256, help="Image width in pixels")
+  parser.add_argument("--height", type=int, default=256, help="Image height in pixels")
+  parser.add_argument("--samples", type=int, default=2048, help="Samples per pixel")
+  parser.add_argument("--max-depth", type=int, default=5, help="Max ray depth")
+  parser.add_argument("--output", default="cornell_box.png", help="Output image file")
+  parser.add_argument("--no-save", action="store_true", help="Skip saving image")
+  return parser.parse_args()
 
 
 def main():
@@ -32,12 +43,14 @@ def main():
   print("=" * 60)
   print()
 
+  args = parse_args()
+
   # Configuration
-  width = 256
-  height = 256
-  samples_per_pixel = 4  # Quick test render
-  max_depth = 5
-  output_file = "cornell_box.png"
+  width = args.width
+  height = args.height
+  samples_per_pixel = args.samples  # Ultra high quality (JIT makes this fast!)
+  max_depth = args.max_depth
+  output_file = args.output
 
   print(f"Resolution: {width}x{height}")
   print(f"Samples per pixel: {samples_per_pixel}")
@@ -78,7 +91,9 @@ def main():
   print()
 
   # Save image
-  if HAS_PIL:
+  if args.no_save:
+    print("Skipping save (--no-save)")
+  elif HAS_PIL:
     img = Image.fromarray(image_np)
     img.save(output_file)
     print(f"✓ Saved to: {output_file}")
